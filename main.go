@@ -2,13 +2,16 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/esiqveland/notify"
 	"github.com/godbus/dbus/v5"
@@ -28,10 +31,20 @@ var (
 	sourceVolumes = make(map[string]float64)
 )
 
+var connectionError = errors.New("connection error")
+
 func main() {
-	if err := run(); err != nil {
-		slog.Error(err.Error())
-		os.Exit(1)
+	for {
+		err := run()
+		if err == connectionError {
+			slog.Info("Attempting reconnection")
+			continue
+		} else if err != nil {
+			slog.Error(err.Error())
+			os.Exit(1)
+		}
+
+		break
 	}
 }
 
@@ -64,7 +77,7 @@ func run() error {
 
 	eventChan := make(chan *proto.SubscribeEvent, 1)
 
-	client.Callback = func(val interface{}) {
+	client.Callback = func(val any) {
 		event, ok := val.(*proto.SubscribeEvent)
 		if !ok {
 			return
@@ -79,6 +92,9 @@ func run() error {
 		}()
 	}
 
+	heartbeat := time.NewTicker(3 * time.Second)
+	defer heartbeat.Stop()
+
 	slog.Info("Listening for PulseAudio events")
 
 	for {
@@ -86,6 +102,14 @@ func run() error {
 		case <-ctx.Done():
 			slog.Info("Quitting")
 			return nil
+		case <-heartbeat.C:
+			if err := client.Request(
+				&proto.GetServerInfo{},
+				&proto.GetServerInfoReply{},
+			); err == io.EOF {
+				slog.Warn("Connection lost")
+				return connectionError
+			}
 		case e := <-eventChan:
 			switch e.Event.GetFacility() {
 			case proto.EventSink:
